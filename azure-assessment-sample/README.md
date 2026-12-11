@@ -48,3 +48,4 @@ docker compose exec web pytest -q
 The PostgreSQL service in Compose is for local development only. For a cloud demonstration, use a separate isolated test database approved for this assessment. Do not use or modify VEGAH subscriptions, credits, infrastructure, repositories, domains, storage, credentials, code or data.
 
 This is a learning POC, not a production-ready application. Authentication, authorization, migrations, backups, rate limiting and additional security hardening are not implemented.
+CI trigger test
