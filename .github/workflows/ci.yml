@@ -1,62 +1,56 @@
 name: TaskBoard CI - Security and Build
 
 on:
-  pull_request:
-    branches: [main]
   push:
-    branches: [main]
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
-
   security-and-quality:
     name: Security and Code Quality
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
-      
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install bandit pip-audit
 
-      
       - name: Gitleaks Secret Scan
         uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      
       - name: Bandit SAST Scan
-        run: |
-          bandit -r app -ll
+        run: bandit -r app -ll
 
-      
       - name: Python Dependency Audit
-        run: |
-          pip-audit
+        run: pip-audit
 
-      
       - name: Hadolint Dockerfile Scan
         uses: hadolint/hadolint-action@v3.1.0
         with:
           dockerfile: Dockerfile
           failure-threshold: warning
 
-      
       - name: Trivy Filesystem Scan
         uses: aquasecurity/trivy-action@0.33.0
         with:
@@ -67,15 +61,11 @@ jobs:
           exit-code: '1'
           format: table
 
-      
       - name: Run Application Tests
-        run: |
-          pytest -q
+        run: pytest -q
 
-      
       - name: Build Docker Image
-        run: |
-          docker build -t taskboard:${{ github.sha }} .
+        run: docker build -t taskboard:${{ github.sha }} .
 
       - name: Trivy Container Image Scan
         uses: aquasecurity/trivy-action@0.33.0
@@ -87,7 +77,6 @@ jobs:
           exit-code: '1'
           format: table
 
-      # 12. Display build information
       - name: Build Summary
         if: success()
         run: |
