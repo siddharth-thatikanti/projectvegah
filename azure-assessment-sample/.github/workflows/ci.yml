@@ -1,22 +1,98 @@
-name: TaskBoard CI
+name: TaskBoard CI - Security and Build
+
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
+
 permissions:
   contents: read
+
 jobs:
-  test-and-build:
+
+  security-and-quality:
+    name: Security and Code Quality
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-      - name: Run tests
-        run: pytest -q
-      - name: Build container
-        run: docker build -t taskboard:${{ github.sha }} .
+
+      
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install bandit pip-audit
+
+      
+      - name: Gitleaks Secret Scan
+        uses: gitleaks/gitleaks-action@v2
+
+      
+      - name: Bandit SAST Scan
+        run: |
+          bandit -r app -ll
+
+      
+      - name: Python Dependency Audit
+        run: |
+          pip-audit
+
+      
+      - name: Hadolint Dockerfile Scan
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: warning
+
+      
+      - name: Trivy Filesystem Scan
+        uses: aquasecurity/trivy-action@0.33.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          format: table
+
+      
+      - name: Run Application Tests
+        run: |
+          pytest -q
+
+      
+      - name: Build Docker Image
+        run: |
+          docker build -t taskboard:${{ github.sha }} .
+
+      - name: Trivy Container Image Scan
+        uses: aquasecurity/trivy-action@0.33.0
+        with:
+          image-ref: taskboard:${{ github.sha }}
+          scan-type: image
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          format: table
+
+      # 12. Display build information
+      - name: Build Summary
+        if: success()
+        run: |
+          echo "All security checks passed."
+          echo "Application tests passed."
+          echo "Docker image built successfully."
+          echo "Image: taskboard:${{ github.sha }}"
+```
