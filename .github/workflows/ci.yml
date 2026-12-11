@@ -95,4 +95,3 @@ jobs:
           echo "Application tests passed."
           echo "Docker image built successfully."
           echo "Image: taskboard:${{ github.sha }}"
-```
