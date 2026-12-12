@@ -73,7 +73,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build Docker Image
-        run: docker build --pull -t "${{ steps.version.outputs.image }}" .
+        run: docker build --pull --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" -t "${{ steps.version.outputs.image }}" .
 
       - name: Push Docker Image to GHCR
         run: docker push "${{ steps.version.outputs.image }}"
