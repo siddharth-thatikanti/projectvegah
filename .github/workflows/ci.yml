@@ -9,45 +9,58 @@ on:
 
 permissions:
   contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ghcr.io/siddharth-thatikanti/taskboard
 
 jobs:
   security-and-quality:
-    name: Security and Code Quality
+    name: Security, Quality and Docker Build
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
     steps:
+      # 1. Checkout source code
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      # 2. Setup Python
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      # 3. Install dependencies
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
           python -m pip install bandit pip-audit
 
+      # 4. Dependency compatibility
       - name: Check Dependency Compatibility
         run: python -m pip check
 
+      # 5. Bandit security scan
       - name: Bandit SAST Scan
         run: bandit -r app -ll
 
+      # 6. Python dependency audit
       - name: Python Dependency Audit
         run: pip-audit -r requirements.txt
 
+      # 7. Dockerfile security/lint scan
       - name: Hadolint Dockerfile Scan
         uses: hadolint/hadolint-action@v3.1.0
         with:
           dockerfile: Dockerfile
           failure-threshold: warning
 
+      # 8. Filesystem security scan
       - name: Trivy Filesystem Scan
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -56,11 +69,16 @@ jobs:
           exit-code: '1'
           format: table
 
+      # 9. Build Docker image
       - name: Build Docker Image
-        run: docker build -t taskboard:${{ github.sha }} .
+        run: |
+          docker build \
+            -t taskboard:${{ github.sha }} \
+            .
 
+      # 10. Scan Docker image
       - name: Trivy Container Image Scan
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@0.36.0
         with:
           image-ref: taskboard:${{ github.sha }}
           scan-type: image
@@ -70,10 +88,37 @@ jobs:
           exit-code: '1'
           format: table
 
+      # 11. Login to GHCR (main branch only)
+      - name: Login to GitHub Container Registry
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 12. Tag and push Docker image
+      - name: Push Docker Image to GHCR
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+
+          docker tag taskboard:${{ github.sha }} \
+            $IMAGE_NAME:${{ github.sha }}
+
+          docker tag taskboard:${{ github.sha }} \
+            $IMAGE_NAME:latest
+
+          docker push $IMAGE_NAME:${{ github.sha }}
+          docker push $IMAGE_NAME:latest
+
+      # 13. Build summary
       - name: Build Summary
         if: success()
         run: |
           echo "Dependency checks passed."
           echo "Security scans passed."
           echo "Docker image built successfully."
-          echo "Image: taskboard:${{ github.sha }}"
+          echo "Commit: ${{ github.sha }}"
+          echo "Image: $IMAGE_NAME:${{ github.sha }}"
+          echo "Latest: $IMAGE_NAME:latest"
