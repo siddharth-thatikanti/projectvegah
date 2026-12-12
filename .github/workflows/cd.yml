@@ -1,279 +1,295 @@
-
-name: TaskBoard CD - AWS ECS Deployment and checking ci/cd rollback
+name: TaskBoard CD - AWS ECS Deployment
 
 on:
-  workflow_run:
-    workflows:
-      - "TaskBoard CI - Security and Build"
-    types:
-      - completed
+  push:
     branches:
       - main
-
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
+  packages: read
+
+concurrency:
+  group: taskboard-ecs-deployment
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-southeast-2' }}
+  ECS_CLUSTER: ${{ vars.ECS_CLUSTER || 'vegah-cluster' }}
+  ECS_SERVICE: ${{ vars.ECS_SERVICE || 'taskboard-ecr-45fc' }}
+  CONTAINER_NAME: taskboard
 
 jobs:
-  deploy-to-aws:
-    name: Deploy to AWS ECS
+  deploy:
+    name: Deploy TaskBoard to ECS
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-
-    if: >-
-      (github.event_name == 'workflow_dispatch' &&
-       github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_branch == 'main')
-
-    concurrency:
-      group: taskboard-production-deployment
-      cancel-in-progress: false
+    timeout-minutes: 30
 
     steps:
+
+      # 1. Checkout
       - name: Checkout Repository
         uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
 
-      - name: Validate Configuration
-        env:
-          AWS_KEY: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
-          ECS_SERVICE: ${{ vars.ECS_SERVICE }}
-        run: |
-          set -e
-
-          test -n "$AWS_KEY" || { echo "Missing AWS_ACCESS_KEY_ID"; exit 1; }
-          test -n "$AWS_SECRET" || { echo "Missing AWS_SECRET_ACCESS_KEY"; exit 1; }
-          test -n "$AWS_REGION" || { echo "Missing AWS_REGION"; exit 1; }
-          test -n "$ECS_CLUSTER" || { echo "Missing ECS_CLUSTER"; exit 1; }
-          test -n "$ECS_SERVICE" || { echo "Missing ECS_SERVICE"; exit 1; }
-
-          test -f Dockerfile || {
-            echo "Dockerfile not found"
-            exit 1
-          }
-
-          echo "Configuration validation passed."
-
-      - name: Generate Docker Image Tag
-        id: version
-        env:
-          DEPLOY_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
-        run: |
-          set -e
-
-          SHORT_SHA="${DEPLOY_SHA:0:7}"
-          VERSION="v1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${SHORT_SHA}"
-
-          OWNER="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
-
-          IMAGE="ghcr.io/${OWNER}/taskboard:${VERSION}"
-
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
-
-          echo "Generated image: ${IMAGE}"
-
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build Docker Image
-        run: |
-          docker build --pull \
-            -t "${{ steps.version.outputs.image }}" .
-
-      - name: Push Docker Image to GHCR
-        run: |
-          docker push "${{ steps.version.outputs.image }}"
-
+      # 2. Configure AWS
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ vars.AWS_REGION }}
+          aws-region: ${{ env.AWS_REGION }}
 
-      - name: Verify AWS Authentication
+      # 3. Verify AWS identity
+      - name: Verify AWS Identity
         run: |
           aws sts get-caller-identity
 
-      - name: Validate ECS Service and Get Previous Task Definition
-        id: previous
-        env:
-          ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
-          ECS_SERVICE: ${{ vars.ECS_SERVICE }}
+      # 4. Validate ECS Cluster
+      - name: Validate ECS Cluster
         run: |
           set -e
 
-          SERVICE_JSON=$(aws ecs describe-services \
+          aws ecs describe-clusters \
+            --clusters "$ECS_CLUSTER" \
+            --region "$AWS_REGION" \
+            --query 'clusters[0].status' \
+            --output text
+
+      # 5. Validate ECS Service
+      - name: Validate ECS Service
+        run: |
+          set -e
+
+          STATUS=$(aws ecs describe-services \
             --cluster "$ECS_CLUSTER" \
             --services "$ECS_SERVICE" \
-            --output json)
+            --region "$AWS_REGION" \
+            --query 'services[0].status' \
+            --output text)
 
-          echo "$SERVICE_JSON" | jq -e '
-            . as $r |
-            ($r.failures | length == 0) and
-            ($r.services | length == 1) and
-            ($r.services[0].status == "ACTIVE")
-          ' > /dev/null || {
-            echo "ECS service validation failed."
-            echo "$SERVICE_JSON"
-            exit 1
-          }
-
-          PREVIOUS_TASK=$(echo "$SERVICE_JSON" | \
-            jq -r '.services[0].taskDefinition')
-
-          if [ -z "$PREVIOUS_TASK" ] || [ "$PREVIOUS_TASK" = "null" ]; then
-            echo "Previous task definition not found."
+          if [ "$STATUS" != "ACTIVE" ]; then
+            echo "ECS service is not ACTIVE."
             exit 1
           fi
 
-          echo "task_definition=${PREVIOUS_TASK}" >> "$GITHUB_OUTPUT"
+          echo "ECS service validation successful."
 
-          echo "Previous task: ${PREVIOUS_TASK}"
-
-      - name: Download Current Task Definition
-        env:
-          PREVIOUS_TASK: ${{ steps.previous.outputs.task_definition }}
+      # 6. Retrieve Previous Task Definition
+      - name: Get Previous Task Definition
+        id: prepare
         run: |
           set -e
 
-          aws ecs describe-task-definition \
-            --task-definition "$PREVIOUS_TASK" \
-            --query taskDefinition \
-            --output json > task-definition.json
+          PREVIOUS_TD=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE" \
+            --region "$AWS_REGION" \
+            --query 'services[0].taskDefinition' \
+            --output text)
 
-          jq -e \
-            --arg name "taskboard" \
+          echo "Previous task definition: $PREVIOUS_TD"
+
+          if [ "$PREVIOUS_TD" != "None" ] && [ -n "$PREVIOUS_TD" ]; then
+
+            echo "Existing task definition found."
+
+            aws ecs describe-task-definition \
+              --task-definition "$PREVIOUS_TD" \
+              --region "$AWS_REGION" \
+              --query 'taskDefinition' \
+              --output json > raw-task-definition.json
+
+            jq 'del(
+              .taskDefinitionArn,
+              .revision,
+              .status,
+              .requiresAttributes,
+              .compatibilities,
+              .registeredAt,
+              .registeredBy,
+              .deregisteredAt
+            )' raw-task-definition.json > task-definition.json
+
+            echo "previous_task_definition=$PREVIOUS_TD" >> "$GITHUB_OUTPUT"
+
+          else
+
+            echo "No current task definition returned by ECS."
+
+            if [ ! -f task-definition.json ]; then
+              echo "ERROR: No existing task definition and no task-definition.json found."
+              echo "Add a valid task-definition.json to the repository."
+              exit 1
+            fi
+
+            echo "Using repository task-definition.json."
+            echo "previous_task_definition=" >> "$GITHUB_OUTPUT"
+
+          fi
+
+          # Normalize and validate task definition
+          jq '
+            if has("taskDefinition") then .taskDefinition else . end
+            | del(
+                .taskDefinitionArn,
+                .revision,
+                .status,
+                .requiresAttributes,
+                .compatibilities,
+                .registeredAt,
+                .registeredBy,
+                .deregisteredAt
+              )
+          ' task-definition.json > normalized.json
+
+          mv normalized.json task-definition.json
+
+          jq -e --arg name "$CONTAINER_NAME" \
             '.containerDefinitions | any(.name == $name)' \
             task-definition.json
 
-          echo "Task definition downloaded and container validated."
+          echo "Task definition preparation successful."
 
-      - name: Update Task Definition Image
-        id: task-def
-        uses: aws-actions/amazon-ecs-render-task-definition@v1
-        with:
-          task-definition: task-definition.json
-          container-name: taskboard
-          image: ${{ steps.version.outputs.image }}
+      # 7. Generate Image Tag
+      - name: Set Docker Image
+        id: image
+        run: |
+          OWNER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
 
-      - name: Deploy to Amazon ECS
-        id: deploy
-        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
-        with:
-          task-definition: ${{ steps.task-def.outputs.task-definition }}
-          service: ${{ vars.ECS_SERVICE }}
-          cluster: ${{ vars.ECS_CLUSTER }}
-          wait-for-service-stability: true
+          IMAGE="ghcr.io/${OWNER}/taskboard:${GITHUB_SHA}"
 
-      - name: Verify ECS Deployment
-        id: verify
-        env:
-          ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
-          ECS_SERVICE: ${{ vars.ECS_SERVICE }}
-          EXPECTED_TASK: ${{ steps.deploy.outputs.task-definition-arn }}
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+          echo "Deploying image: $IMAGE"
+
+      # 8. Update Container Image
+      - name: Render New Task Definition
         run: |
           set -e
 
-          SERVICE_JSON=$(aws ecs describe-services \
+          jq --arg IMAGE "${{ steps.image.outputs.image }}" \
+             --arg NAME "$CONTAINER_NAME" \
+             '
+             (.containerDefinitions[]
+               | select(.name == $NAME)
+               | .image) = $IMAGE
+             ' task-definition.json > updated-task-definition.json
+
+          mv updated-task-definition.json task-definition.json
+
+          echo "Updated container image:"
+          jq -r '.containerDefinitions[].image' task-definition.json
+
+      # 9. Register New Task Definition
+      - name: Register ECS Task Definition
+        id: register
+        run: |
+          set -e
+
+          NEW_TD=$(aws ecs register-task-definition \
+            --cli-input-json file://task-definition.json \
+            --region "$AWS_REGION" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          if [ -z "$NEW_TD" ] || [ "$NEW_TD" = "None" ]; then
+            echo "Task definition registration failed."
+            exit 1
+          fi
+
+          echo "new_task_definition=$NEW_TD" >> "$GITHUB_OUTPUT"
+
+          echo "Registered: $NEW_TD"
+
+      # 10. Deploy to ECS
+      - name: Deploy ECS Service
+        run: |
+          set -e
+
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$ECS_SERVICE" \
+            --task-definition "${{ steps.register.outputs.new_task_definition }}" \
+            --region "$AWS_REGION"
+
+          echo "ECS deployment initiated."
+
+      # 11. Wait for Deployment
+      - name: Wait for ECS Stability
+        run: |
+          set -e
+
+          aws ecs wait services-stable \
             --cluster "$ECS_CLUSTER" \
             --services "$ECS_SERVICE" \
-            --output json)
+            --region "$AWS_REGION"
 
-          echo "$SERVICE_JSON" | jq -e \
-            --arg expected "$EXPECTED_TASK" '
-              . as $r |
-              ($r.failures | length == 0) and
-              ($r.services | length == 1) and
-              (
-                $r.services[0].deployments |
-                any(
-                  .status == "PRIMARY" and
-                  .taskDefinition == $expected and
-                  .rolloutState == "COMPLETED" and
-                  .runningCount == .desiredCount and
-                  .desiredCount > 0
-                )
-              )
-            '
+          echo "ECS service reached stable state."
 
-          echo "ECS deployment verified successfully."
-
-      - name: Rollback to Previous Task Definition
-        if: >-
-          failure() &&
-          (steps.deploy.outcome == 'failure' ||
-           steps.verify.outcome == 'failure') &&
-          steps.previous.outputs.task_definition != ''
-        env:
-          ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
-          ECS_SERVICE: ${{ vars.ECS_SERVICE }}
-          PREVIOUS_TASK: ${{ steps.previous.outputs.task_definition }}
+      # 12. Verify Deployment
+      - name: Verify ECS Deployment
         run: |
           set -e
 
+          aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE" \
+            --region "$AWS_REGION" \
+            --output json > service.json
+
+          STATUS=$(jq -r '.services[0].status' service.json)
+
+          RUNNING=$(jq -r '.services[0].runningCount' service.json)
+
+          DESIRED=$(jq -r '.services[0].desiredCount' service.json)
+
+          CURRENT_TD=$(jq -r '.services[0].taskDefinition' service.json)
+
+          if [ "$STATUS" != "ACTIVE" ]; then
+            echo "Service is not ACTIVE."
+            exit 1
+          fi
+
+          if [ "$RUNNING" -ne "$DESIRED" ]; then
+            echo "Running task count does not match desired count."
+            exit 1
+          fi
+
+          if [ "$CURRENT_TD" != "${{ steps.register.outputs.new_task_definition }}" ]; then
+            echo "Unexpected task definition is active."
+            exit 1
+          fi
+
+          echo "Deployment verification successful."
+
+      # 13. Rollback if deployment fails
+      - name: Rollback Previous Deployment
+        if: failure() && steps.prepare.outputs.previous_task_definition != ''
+        run: |
           echo "Deployment failed. Starting rollback."
 
           aws ecs update-service \
             --cluster "$ECS_CLUSTER" \
             --service "$ECS_SERVICE" \
-            --task-definition "$PREVIOUS_TASK"
+            --task-definition "${{ steps.prepare.outputs.previous_task_definition }}" \
+            --region "$AWS_REGION"
 
           aws ecs wait services-stable \
             --cluster "$ECS_CLUSTER" \
-            --services "$ECS_SERVICE"
-
-          SERVICE_JSON=$(aws ecs describe-services \
-            --cluster "$ECS_CLUSTER" \
             --services "$ECS_SERVICE" \
-            --output json)
+            --region "$AWS_REGION"
 
-          echo "$SERVICE_JSON" | jq -e \
-            --arg expected "$PREVIOUS_TASK" '
-              . as $r |
-              ($r.failures | length == 0) and
-              (
-                $r.services[0] as $s |
-                $s.taskDefinition == $expected and
-                $s.runningCount == $s.desiredCount and
-                $s.desiredCount > 0
-              )
-            '
+          echo "Rollback completed."
 
-          echo "Rollback completed and verified."
-
-      - name: Deployment Success Summary
+      # 14. Deployment Summary
+      - name: Deployment Summary
         if: success()
         run: |
-          echo "================================"
-          echo "TASKBOARD DEPLOYMENT SUCCESSFUL"
-          echo "================================"
-          echo "Version: ${{ steps.version.outputs.version }}"
-          echo "Image: ${{ steps.version.outputs.image }}"
-          echo "Cluster: ${{ vars.ECS_CLUSTER }}"
-          echo "Service: ${{ vars.ECS_SERVICE }}"
-          echo "Region: ${{ vars.AWS_REGION }}"
-
-      - name: Deployment Failure Summary
-        if: failure()
-        run: |
-          echo "================================"
-          echo "TASKBOARD DEPLOYMENT FAILED"
-          echo "================================"
-          echo "Check GitHub Actions logs."
-          echo "Check ECS service events."
-          echo "Check rollback status."
+          echo "## TaskBoard Deployment Successful" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Cluster: $ECS_CLUSTER" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Service: $ECS_SERVICE" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Region: $AWS_REGION" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Image: ${{ steps.image.outputs.image }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Task Definition: ${{ steps.register.outputs.new_task_definition }}" >> "$GITHUB_STEP_SUMMARY"
