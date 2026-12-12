@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TaskBoard | Engineering Workbench</title><link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar"><div class="brand"><span class="brand-mark">T</span><span>TaskBoard</span></div><span class="status"><i></i> API-connected workspace</span></header>
+    <section class="hero"><div class="hero-copy"><p class="eyebrow">ENGINEERING WORKSPACE</p><h1>Make work<br><span>visible.</span></h1><p class="sub">A small task tracker running on a containerized API and PostgreSQL.</p></div><img id="hero-image" src="/static/hero.svg" alt="Abstract cloud and deployment illustration"></section>
+    <section class="content"><div class="section-heading"><div><p class="eyebrow">YOUR WORKSPACE</p><h2>Tasks</h2></div><span id="task-count" class="count">Loading…</span></div>
+      <form id="task-form" class="task-form"><input id="title" maxlength="160" placeholder="What needs to get done?" required><input id="description" maxlength="500" placeholder="Short description (optional)"><button type="submit">Add task <span>＋</span></button></form>
+      <p id="message" role="status" aria-live="polite"></p><div id="tasks" class="tasks"></div>
+    </section>
+    <footer><span>TaskBoard demo</span><span>FastAPI · PostgreSQL · Docker</span></footer>
+  </main><script src="/static/app.js"></script>
+</body></html>
