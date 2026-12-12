@@ -53,6 +53,7 @@ jobs:
       # 2. Verify AWS identity
       - name: Verify AWS Identity
         run: |
+          set -euo pipefail
           aws sts get-caller-identity
 
       # 3. Verify GHCR image
@@ -60,6 +61,8 @@ jobs:
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+
           echo "$GHCR_TOKEN" | docker login ghcr.io \
             -u "${{ github.actor }}" \
             --password-stdin
@@ -74,35 +77,53 @@ jobs:
         run: |
           set -euo pipefail
 
-          SERVICE_JSON=$(aws ecs describe-services \
+          aws ecs describe-services \
             --cluster "$ECS_CLUSTER" \
             --services "$ECS_SERVICE" \
             --region "$AWS_REGION" \
-            --output json)
+            --output json > service.json
+
+          SERVICE_JSON=$(cat service.json)
 
           if ! jq -e '.services | length == 1' \
-            <<< "$SERVICE_JSON" > /dev/null; then
+            service.json > /dev/null; then
 
             echo "ERROR: ECS service not found."
 
-            jq '.failures' <<< "$SERVICE_JSON"
-
+            jq '.failures' service.json
             exit 1
           fi
 
           if ! jq -e '.services[0].status == "ACTIVE"' \
-            <<< "$SERVICE_JSON" > /dev/null; then
+            service.json > /dev/null; then
 
             echo "ERROR: ECS service is not ACTIVE."
             exit 1
           fi
 
-          CURRENT_TASK_DEF=$(jq -r \
-            '.services[0].taskDefinition // empty' \
-            <<< "$SERVICE_JSON")
+          # Read task definition from service or PRIMARY deployment
+          CURRENT_TASK_DEF=$(jq -r '
+            .services[0].taskDefinition //
+            (
+              .services[0].deployments[]? |
+              select(.status == "PRIMARY") |
+              .taskDefinition
+            ) //
+            empty
+          ' service.json)
 
-          if [ -z "$CURRENT_TASK_DEF" ]; then
-            echo "ERROR: No current task definition found."
+          if [ -z "$CURRENT_TASK_DEF" ] || \
+             [ "$CURRENT_TASK_DEF" = "null" ]; then
+
+            echo "ERROR: Previous task definition not found."
+            echo "Inspecting ECS service response:"
+            jq '.services[0] | {
+              serviceName,
+              status,
+              taskDefinition,
+              deployments
+            }' service.json
+
             exit 1
           fi
 
@@ -110,13 +131,14 @@ jobs:
 
           echo "task_def=$CURRENT_TASK_DEF" >> "$GITHUB_OUTPUT"
 
+          # Download existing task definition
           aws ecs describe-task-definition \
             --task-definition "$CURRENT_TASK_DEF" \
             --region "$AWS_REGION" \
             --query 'taskDefinition' \
-            > task-definition.json
+            --output json > task-definition.json
 
-          # Validate configured task family
+          # Validate task family
           ACTUAL_FAMILY=$(jq -r '.family' task-definition.json)
 
           if [ "$ACTUAL_FAMILY" != "$TASK_FAMILY" ]; then
@@ -125,6 +147,8 @@ jobs:
             echo "Actual: $ACTUAL_FAMILY"
             exit 1
           fi
+
+          echo "Task family validated: $ACTUAL_FAMILY"
 
       # 5. Update container image
       - name: Update Container Image
@@ -161,7 +185,7 @@ jobs:
           jq -r '.containerDefinitions[] | [.name, .image] | @tsv' \
             task-definition.json
 
-      
+      # 6. Register new task definition
       - name: Register New Task Definition
         id: register
         run: |
@@ -173,7 +197,9 @@ jobs:
             --query 'taskDefinition.taskDefinitionArn' \
             --output text)
 
-          if [ -z "$NEW_TASK_DEF" ] || [ "$NEW_TASK_DEF" = "None" ]; then
+          if [ -z "$NEW_TASK_DEF" ] || \
+             [ "$NEW_TASK_DEF" = "None" ]; then
+
             echo "ERROR: Task definition registration failed."
             exit 1
           fi
@@ -182,7 +208,7 @@ jobs:
 
           echo "New task definition: $NEW_TASK_DEF"
 
-      
+      # 7. Deploy to ECS
       - name: Deploy to ECS
         run: |
           set -euo pipefail
@@ -195,29 +221,40 @@ jobs:
 
           echo "ECS deployment started."
 
-      
+      # 8. Wait for ECS stability
       - name: Wait for ECS Stability
         id: stability
         continue-on-error: true
         timeout-minutes: 15
         run: |
+          set -euo pipefail
+
           aws ecs wait services-stable \
             --cluster "$ECS_CLUSTER" \
             --services "$ECS_SERVICE" \
             --region "$AWS_REGION"
 
-
+      # 9. Automatic rollback
       - name: Rollback Deployment
+        id: rollback
         if: steps.stability.outcome == 'failure'
+        timeout-minutes: 15
         run: |
           set -euo pipefail
 
           echo "Deployment failed. Starting rollback..."
 
+          PREVIOUS_TASK_DEF="${{ steps.current.outputs.task_def }}"
+
+          if [ -z "$PREVIOUS_TASK_DEF" ]; then
+            echo "ERROR: Previous task definition is unavailable."
+            exit 1
+          fi
+
           aws ecs update-service \
             --cluster "$ECS_CLUSTER" \
             --service "$ECS_SERVICE" \
-            --task-definition "${{ steps.current.outputs.task_def }}" \
+            --task-definition "$PREVIOUS_TASK_DEF" \
             --region "$AWS_REGION"
 
           aws ecs wait services-stable \
@@ -225,8 +262,9 @@ jobs:
             --services "$ECS_SERVICE" \
             --region "$AWS_REGION"
 
-          echo "Rollback completed."
+          echo "Rollback completed successfully."
 
+      # 10. Final deployment verification
       - name: Verify ECS Deployment
         if: steps.stability.outcome == 'success'
         run: |
@@ -257,12 +295,13 @@ jobs:
 
           echo "TASKBOARD DEPLOYMENT SUCCESSFUL!"
 
-      # 11. Fail workflow if deployment or rollback failed
+      # 11. Final workflow result
       - name: Check Deployment Result
         if: always()
         run: |
-          if [ "${{ steps.stability.outcome }}" = "failure" ]; then
+          if [ "${{ steps.stability.outcome }}" != "success" ]; then
             echo "ERROR: ECS deployment failed."
+            echo "Rollback outcome: ${{ steps.rollback.outcome }}"
             exit 1
           fi
 
