@@ -31,7 +31,7 @@ jobs:
   deploy:
     name: Deploy TaskBoard to ECS
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
 
     if: |
       github.event_name == 'workflow_dispatch' ||
@@ -54,6 +54,7 @@ jobs:
       - name: Verify AWS Identity
         run: |
           set -euo pipefail
+
           aws sts get-caller-identity
 
       # 3. Verify GHCR image
@@ -83,8 +84,7 @@ jobs:
             --region "$AWS_REGION" \
             --output json > service.json
 
-          SERVICE_JSON=$(cat service.json)
-
+          # Validate ECS service
           if ! jq -e '.services | length == 1' \
             service.json > /dev/null; then
 
@@ -101,7 +101,7 @@ jobs:
             exit 1
           fi
 
-          # Read task definition from service or PRIMARY deployment
+          # Get task definition from service or PRIMARY deployment
           CURRENT_TASK_DEF=$(jq -r '
             .services[0].taskDefinition //
             (
@@ -116,7 +116,7 @@ jobs:
              [ "$CURRENT_TASK_DEF" = "null" ]; then
 
             echo "ERROR: Previous task definition not found."
-            echo "Inspecting ECS service response:"
+
             jq '.services[0] | {
               serviceName,
               status,
@@ -129,9 +129,10 @@ jobs:
 
           echo "Current task definition: $CURRENT_TASK_DEF"
 
+          # Save previous task definition for rollback
           echo "task_def=$CURRENT_TASK_DEF" >> "$GITHUB_OUTPUT"
 
-          # Download existing task definition
+          # Download current task definition
           aws ecs describe-task-definition \
             --task-definition "$CURRENT_TASK_DEF" \
             --region "$AWS_REGION" \
@@ -150,7 +151,7 @@ jobs:
 
           echo "Task family validated: $ACTUAL_FAMILY"
 
-      # 5. Update container image
+      # 5. Update container image and clean metadata
       - name: Update Container Image
         run: |
           set -euo pipefail
@@ -162,11 +163,14 @@ jobs:
 
           if [ "$COUNT" -ne 1 ]; then
             echo "ERROR: Container $CONTAINER_NAME not found."
+
             echo "Available containers:"
             jq -r '.containerDefinitions[].name' task-definition.json
+
             exit 1
           fi
 
+          # Update image and remove AWS-generated metadata
           jq \
             --arg NAME "$CONTAINER_NAME" \
             --arg IMAGE "$GHCR_IMAGE" \
@@ -177,6 +181,17 @@ jobs:
               else .
               end
             )
+            |
+            del(
+              .taskDefinitionArn,
+              .revision,
+              .status,
+              .requiresAttributes,
+              .compatibilities,
+              .registeredAt,
+              .registeredBy,
+              .deregisteredAt
+            )
             ' task-definition.json > updated-task-definition.json
 
           mv updated-task-definition.json task-definition.json
@@ -184,6 +199,8 @@ jobs:
           echo "Updated container image:"
           jq -r '.containerDefinitions[] | [.name, .image] | @tsv' \
             task-definition.json
+
+          echo "Task definition metadata cleaned."
 
       # 6. Register new task definition
       - name: Register New Task Definition
@@ -219,7 +236,7 @@ jobs:
             --task-definition "${{ steps.register.outputs.new_task_def }}" \
             --region "$AWS_REGION"
 
-          echo "ECS deployment started."
+          echo "ECS deployment started successfully."
 
       # 8. Wait for ECS stability
       - name: Wait for ECS Stability
@@ -234,6 +251,8 @@ jobs:
             --services "$ECS_SERVICE" \
             --region "$AWS_REGION"
 
+          echo "ECS service is stable."
+
       # 9. Automatic rollback
       - name: Rollback Deployment
         id: rollback
@@ -247,9 +266,11 @@ jobs:
           PREVIOUS_TASK_DEF="${{ steps.current.outputs.task_def }}"
 
           if [ -z "$PREVIOUS_TASK_DEF" ]; then
-            echo "ERROR: Previous task definition is unavailable."
+            echo "ERROR: Previous task definition unavailable."
             exit 1
           fi
+
+          echo "Restoring: $PREVIOUS_TASK_DEF"
 
           aws ecs update-service \
             --cluster "$ECS_CLUSTER" \
