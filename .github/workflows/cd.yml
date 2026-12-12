@@ -1,7 +1,11 @@
-name: TaskBoard CD - Deploy to AWS ECS
+name: TaskBoard CD - AWS ECS Deployment
 
 on:
-  push:
+  workflow_run:
+    workflows:
+      - "TaskBoard CI - Security and Build"
+    types:
+      - completed
     branches:
       - main
   workflow_dispatch:
@@ -12,9 +16,16 @@ permissions:
 
 jobs:
   deploy-to-aws:
-    name: Deploy TaskBoard to AWS ECS
+    name: Deploy to AWS ECS
     runs-on: ubuntu-latest
     timeout-minutes: 45
+
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main')
 
     concurrency:
       group: taskboard-production-deployment
@@ -23,23 +34,36 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
-
-      - name: Generate Image Version
-        id: version
-        run: |
-          SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
-          VERSION="v1-${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
-          OWNER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
-
-          echo "image=ghcr.io/${OWNER}/taskboard:${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "sha_image=ghcr.io/${OWNER}/taskboard:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
-
-      - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ vars.AWS_REGION }}
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Validate Configuration
+        env:
+          AWS_KEY: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+          ECS_SERVICE: ${{ vars.ECS_SERVICE }}
+        run: |
+          test -n "$AWS_KEY" || { echo "AWS_ACCESS_KEY_ID is missing"; exit 1; }
+          test -n "$AWS_SECRET" || { echo "AWS_SECRET_ACCESS_KEY is missing"; exit 1; }
+          test -n "$AWS_REGION" || { echo "AWS_REGION is missing"; exit 1; }
+          test -n "$ECS_CLUSTER" || { echo "ECS_CLUSTER is missing"; exit 1; }
+          test -n "$ECS_SERVICE" || { echo "ECS_SERVICE is missing"; exit 1; }
+          test -f Dockerfile || { echo "Dockerfile not found in repository root"; exit 1; }
+
+      - name: Generate Docker Image Tag
+        id: version
+        env:
+          DEPLOY_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          SHORT_SHA="${DEPLOY_SHA:0:7}"
+          VERSION="v1-${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
+          OWNER="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          IMAGE="ghcr.io/${OWNER}/taskboard:${VERSION}"
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
 
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v3
@@ -48,36 +72,42 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and Push Docker Image
-        run: |
-          docker build \
-            -t "${{ steps.version.outputs.image }}" \
-            -t "${{ steps.version.outputs.sha_image }}" \
-            .
-          docker push "${{ steps.version.outputs.image }}"
-          docker push "${{ steps.version.outputs.sha_image }}"
+      - name: Build Docker Image
+        run: docker build --pull -t "${{ steps.version.outputs.image }}" .
 
-      - name: Download Current ECS Task Definition
+      - name: Push Docker Image to GHCR
+        run: docker push "${{ steps.version.outputs.image }}"
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Verify AWS Authentication
+        run: aws sts get-caller-identity
+
+      - name: Get Current ECS Task Definition
         id: previous
+        env:
+          ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+          ECS_SERVICE: ${{ vars.ECS_SERVICE }}
         run: |
-          PREVIOUS_TASK=$(aws ecs describe-services \
-            --cluster "${{ vars.ECS_CLUSTER }}" \
-            --services "${{ vars.ECS_SERVICE }}" \
-            --query 'services[0].taskDefinition' \
-            --output text)
+          PREVIOUS_TASK="$(aws ecs describe-services             --cluster "$ECS_CLUSTER"             --services "$ECS_SERVICE"             --query 'services[0].taskDefinition'             --output text)"
 
           if [ -z "$PREVIOUS_TASK" ] || [ "$PREVIOUS_TASK" = "None" ]; then
-            echo "Current task definition not found."
+            echo "Could not find the current ECS task definition."
             exit 1
           fi
 
           echo "task_definition=${PREVIOUS_TASK}" >> "$GITHUB_OUTPUT"
-          aws ecs describe-task-definition \
-            --task-definition "$PREVIOUS_TASK" \
-            --query taskDefinition \
-            --output json > task-definition.json
 
-      - name: Render New Task Definition
+      - name: Download Current Task Definition
+        run: |
+          aws ecs describe-task-definition             --task-definition "${{ steps.previous.outputs.task_definition }}"             --query taskDefinition             --output json > task-definition.json
+
+      - name: Update Task Definition Image
         id: task-def
         uses: aws-actions/amazon-ecs-render-task-definition@v1
         with:
@@ -85,7 +115,7 @@ jobs:
           container-name: taskboard
           image: ${{ steps.version.outputs.image }}
 
-      - name: Deploy to ECS
+      - name: Deploy to Amazon ECS
         id: deploy
         uses: aws-actions/amazon-ecs-deploy-task-definition@v2
         with:
@@ -95,19 +125,62 @@ jobs:
           wait-for-service-stability: true
 
       - name: Verify ECS Deployment
+        id: verify
         env:
+          ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+          ECS_SERVICE: ${{ vars.ECS_SERVICE }}
           EXPECTED_TASK: ${{ steps.deploy.outputs.task-definition-arn }}
         run: |
-          PRIMARY=$(aws ecs describe-services \
-            --cluster "${{ vars.ECS_CLUSTER }}" \
-            --services "${{ vars.ECS_SERVICE }}" \
-            --query 'services[0].deployments[?status==`PRIMARY`]|[0]' \
-            --output json)
+          PRIMARY="$(aws ecs describe-services             --cluster "$ECS_CLUSTER"             --services "$ECS_SERVICE"             --query 'services[0].deployments[?status==`PRIMARY`]|[0]'             --output json)"
 
           echo "$PRIMARY"
-          echo "$PRIMARY" | jq -e \
-            --arg expected "$EXPECTED_TASK" \
-            '.taskDefinition == $expected and
-             .rolloutState == "COMPLETED" and
-             .runningCount == .desiredCount and
-             .desiredCount > 0'
+
+          echo "$PRIMARY" | jq -e             --arg expected "$EXPECTED_TASK"             '
+              .taskDefinition == $expected and
+              .rolloutState == "COMPLETED" and
+              .runningCount == .desiredCount and
+              .desiredCount > 0
+            '
+
+          echo "ECS deployment verified successfully."
+
+      - name: Rollback to Previous Task Definition
+        if: >-
+          failure() &&
+          (steps.deploy.outcome == 'failure' ||
+           steps.verify.outcome == 'failure') &&
+          steps.previous.outputs.task_definition != ''
+        env:
+          ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+          ECS_SERVICE: ${{ vars.ECS_SERVICE }}
+          PREVIOUS_TASK: ${{ steps.previous.outputs.task_definition }}
+        run: |
+          echo "Deployment failed. Starting rollback."
+
+          aws ecs update-service             --cluster "$ECS_CLUSTER"             --service "$ECS_SERVICE"             --task-definition "$PREVIOUS_TASK"
+
+          aws ecs wait services-stable             --cluster "$ECS_CLUSTER"             --services "$ECS_SERVICE"
+
+          CURRENT_TASK="$(aws ecs describe-services             --cluster "$ECS_CLUSTER"             --services "$ECS_SERVICE"             --query 'services[0].taskDefinition'             --output text)"
+
+          if [ "$CURRENT_TASK" != "$PREVIOUS_TASK" ]; then
+            echo "Rollback verification failed."
+            exit 1
+          fi
+
+          echo "Rollback completed. Previous task definition is active."
+
+      - name: Deployment Success Summary
+        if: success()
+        run: |
+          echo "TaskBoard deployment completed successfully."
+          echo "Version: ${{ steps.version.outputs.version }}"
+          echo "Image: ${{ steps.version.outputs.image }}"
+          echo "ECS Cluster: ${{ vars.ECS_CLUSTER }}"
+          echo "ECS Service: ${{ vars.ECS_SERVICE }}"
+
+      - name: Deployment Failure Summary
+        if: failure()
+        run: |
+          echo "TaskBoard deployment failed."
+          echo "Check the workflow logs, ECS service events, and rollback result."
