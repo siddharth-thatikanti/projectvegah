@@ -1,5 +1,5 @@
 
-name: TaskBoard CD - AWS ECS Deployment
+name: TaskBoard CD - AWS ECS Deployment and checking ci/cd rollback
 
 on:
   workflow_run:
