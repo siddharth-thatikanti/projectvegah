@@ -1,3 +1,4 @@
+
 name: TaskBoard CD - GHCR to AWS ECS
 
 on:
@@ -12,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "GHCR image tag (leave empty to use current commit SHA)"
+        description: "GHCR image tag (leave empty for current commit SHA)"
         required: false
         type: string
 
@@ -29,6 +30,7 @@ env:
 
   ECS_CLUSTER: vegah-cluster
   ECS_SERVICE: taskboard-ecr-45fc
+
   TASK_FAMILY: vegah-cluster-taskboard-ecr-45fc
   CONTAINER_NAME: Main
 
@@ -39,14 +41,10 @@ env:
   ECS_GATEWAY_HOST_SUFFIX: .ecs.ap-southeast-2.amazonaws.com
 
 jobs:
-
   deploy:
-
     name: Deploy TaskBoard to AWS ECS
-
     runs-on: ubuntu-latest
-
-    timeout-minutes: 40
+    timeout-minutes: 45
 
     if: |
       github.event_name == 'workflow_dispatch' ||
@@ -58,88 +56,64 @@ jobs:
     steps:
 
       # --------------------------------------------------
-      # 1. Determine immutable image tag
+      # 1. Determine image tag
       # --------------------------------------------------
 
       - name: Determine Image Tag
-
         id: image
-
         shell: bash
-
         run: |
-
           set -euo pipefail
 
           if [ "${{ github.event_name }}" = "workflow_run" ]; then
-
             IMAGE_TAG="${{ github.event.workflow_run.head_sha }}"
-
           else
-
             IMAGE_TAG="${{ inputs.image_tag }}"
 
             if [ -z "$IMAGE_TAG" ]; then
               IMAGE_TAG="${GITHUB_SHA}"
             fi
-
           fi
 
           IMAGE="${GHCR_IMAGE_BASE}:${IMAGE_TAG}"
 
           echo "tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
-
           echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
 
           echo "Deploying image: $IMAGE"
 
-
       # --------------------------------------------------
-      # 2. Configure AWS credentials
+      # 2. Configure AWS
       # --------------------------------------------------
 
       - name: Configure AWS Credentials
-
         uses: aws-actions/configure-aws-credentials@v4
-
         with:
-
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-
           aws-region: ${{ env.AWS_REGION }}
 
-
       # --------------------------------------------------
-      # 3. Verify AWS identity
+      # 3. Verify AWS
       # --------------------------------------------------
 
       - name: Verify AWS Identity
-
         run: |
-
           set -euo pipefail
 
           aws sts get-caller-identity
 
           echo "AWS authentication successful."
 
-
       # --------------------------------------------------
       # 4. Verify GHCR image
       # --------------------------------------------------
 
       - name: Verify GHCR Image
-
         env:
-
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
           GHCR_IMAGE: ${{ steps.image.outputs.image }}
-
         run: |
-
           set -euo pipefail
 
           echo "$GHCR_TOKEN" | docker login ghcr.io \
@@ -150,18 +124,18 @@ jobs:
 
           echo "GHCR image verified: $GHCR_IMAGE"
 
-
       # --------------------------------------------------
       # 5. Get current ECS task definition
+      #    Multiple fallback mechanisms
       # --------------------------------------------------
 
       - name: Get Current Task Definition
-
         id: current
-
+        shell: bash
         run: |
-
           set -euo pipefail
+
+          echo "Retrieving ECS service information..."
 
           aws ecs describe-services \
             --cluster "$ECS_CLUSTER" \
@@ -169,51 +143,116 @@ jobs:
             --region "$AWS_REGION" \
             --output json > service.json
 
-          # Validate service existence
+          echo "ECS service response:"
+          jq '{
+            failures: .failures,
+            service: [
+              .services[]? | {
+                serviceName,
+                status,
+                taskDefinition,
+                runningCount,
+                desiredCount,
+                resourceManagementType
+              }
+            ]
+          }' service.json
 
-          if ! jq -e '.services | length == 1' \
-            service.json > /dev/null; then
+          SERVICE_COUNT=$(jq '.services | length' service.json)
 
-            echo "ERROR: ECS service not found."
-
+          if [ "$SERVICE_COUNT" -ne 1 ]; then
+            echo "ERROR: ECS service not found or ambiguous."
             jq '.failures' service.json
-
             exit 1
-
           fi
 
-          # Validate service status
+          SERVICE_STATUS=$(jq -r '.services[0].status' service.json)
 
-          if ! jq -e '.services[0].status == "ACTIVE"' \
-            service.json > /dev/null; then
-
+          if [ "$SERVICE_STATUS" != "ACTIVE" ]; then
             echo "ERROR: ECS service is not ACTIVE."
-
             exit 1
-
           fi
 
-          # Retrieve current task definition
+          # First attempt: get task definition from ECS service.
 
           CURRENT_TASK_DEF=$(jq -r \
             '.services[0].taskDefinition // empty' \
             service.json)
 
-          if [ -z "$CURRENT_TASK_DEF" ]; then
+          if [ -n "$CURRENT_TASK_DEF" ] &&
+             [ "$CURRENT_TASK_DEF" != "null" ]; then
 
-            echo "ERROR: Current task definition not found."
+            echo "Task definition found in ECS service."
 
-            jq '.services[0]' service.json
+          else
 
-            exit 1
+            echo "WARNING: Service taskDefinition field is empty."
+            echo "Attempting running-task fallback..."
+
+            # Second attempt: retrieve from running tasks.
+
+            aws ecs list-tasks \
+              --cluster "$ECS_CLUSTER" \
+              --service-name "$ECS_SERVICE" \
+              --desired-status RUNNING \
+              --region "$AWS_REGION" \
+              --output json > running-tasks.json
+
+            TASK_ARN=$(jq -r '.taskArns[0] // empty' \
+              running-tasks.json)
+
+            if [ -n "$TASK_ARN" ]; then
+
+              CURRENT_TASK_DEF=$(aws ecs describe-tasks \
+                --cluster "$ECS_CLUSTER" \
+                --tasks "$TASK_ARN" \
+                --region "$AWS_REGION" \
+                --query 'tasks[0].taskDefinitionArn' \
+                --output text)
+
+            fi
 
           fi
 
-          echo "Current task definition: $CURRENT_TASK_DEF"
+          # Third attempt: latest ACTIVE task definition in family.
 
-          echo "task_def=$CURRENT_TASK_DEF" >> "$GITHUB_OUTPUT"
+          if [ -z "${CURRENT_TASK_DEF:-}" ] ||
+             [ "$CURRENT_TASK_DEF" = "None" ] ||
+             [ "$CURRENT_TASK_DEF" = "null" ]; then
 
-          # Download current task definition
+            echo "WARNING: Running-task fallback unsuccessful."
+            echo "Searching ACTIVE task definition revisions..."
+
+            CURRENT_TASK_DEF=$(aws ecs list-task-definitions \
+              --family-prefix "$TASK_FAMILY" \
+              --status ACTIVE \
+              --sort DESC \
+              --max-items 1 \
+              --region "$AWS_REGION" \
+              --query 'taskDefinitionArns[0]' \
+              --output text)
+
+          fi
+
+          if [ -z "$CURRENT_TASK_DEF" ] ||
+             [ "$CURRENT_TASK_DEF" = "None" ] ||
+             [ "$CURRENT_TASK_DEF" = "null" ]; then
+
+            echo "ERROR: No active task definition could be found."
+            echo "Configured family: $TASK_FAMILY"
+
+            aws ecs list-task-definitions \
+              --family-prefix "$TASK_FAMILY" \
+              --region "$AWS_REGION" \
+              --output table
+
+            exit 1
+          fi
+
+          echo "Selected task definition:"
+          echo "$CURRENT_TASK_DEF"
+
+          # Retrieve full task definition.
 
           aws ecs describe-task-definition \
             --task-definition "$CURRENT_TASK_DEF" \
@@ -221,37 +260,51 @@ jobs:
             --query 'taskDefinition' \
             --output json > task-definition.json
 
-          # Validate task family
+          # Validate downloaded task definition.
 
-          ACTUAL_FAMILY=$(jq -r '.family' task-definition.json)
+          if ! jq -e '.family and .containerDefinitions' \
+            task-definition.json > /dev/null; then
 
-          if [ "$ACTUAL_FAMILY" != "$TASK_FAMILY" ]; then
-
-            echo "ERROR: Task family mismatch."
-
-            echo "Expected: $TASK_FAMILY"
-
-            echo "Actual: $ACTUAL_FAMILY"
-
+            echo "ERROR: Invalid task definition response."
+            cat task-definition.json
             exit 1
 
           fi
 
+          ACTUAL_FAMILY=$(jq -r '.family' task-definition.json)
+
+          if [ "$ACTUAL_FAMILY" != "$TASK_FAMILY" ]; then
+            echo "ERROR: Task family mismatch."
+            echo "Expected: $TASK_FAMILY"
+            echo "Actual: $ACTUAL_FAMILY"
+            exit 1
+          fi
+
           echo "Task family validated: $ACTUAL_FAMILY"
 
+          echo "task_def=$CURRENT_TASK_DEF" >> "$GITHUB_OUTPUT"
+
+          echo "Current task definition retrieved successfully."
+
+          jq '{
+            family,
+            revision,
+            containerDefinitions: [
+              .containerDefinitions[] | {
+                name,
+                image
+              }
+            ]
+          }' task-definition.json
 
       # --------------------------------------------------
       # 6. Update container image
       # --------------------------------------------------
 
       - name: Update Container Image
-
         env:
-
           GHCR_IMAGE: ${{ steps.image.outputs.image }}
-
         run: |
-
           set -euo pipefail
 
           COUNT=$(jq \
@@ -261,17 +314,13 @@ jobs:
             task-definition.json)
 
           if [ "$COUNT" -ne 1 ]; then
-
             echo "ERROR: Container $CONTAINER_NAME not found."
 
             jq -r '.containerDefinitions[].name' \
               task-definition.json
 
             exit 1
-
           fi
-
-          # Update image and remove AWS-generated metadata
 
           jq \
             --arg NAME "$CONTAINER_NAME" \
@@ -305,17 +354,13 @@ jobs:
             [.name, .image] | @tsv
           ' task-definition.json
 
-
       # --------------------------------------------------
       # 7. Register new task definition
       # --------------------------------------------------
 
       - name: Register New Task Definition
-
         id: register
-
         run: |
-
           set -euo pipefail
 
           NEW_TASK_DEF=$(aws ecs register-task-definition \
@@ -328,24 +373,19 @@ jobs:
              [ "$NEW_TASK_DEF" = "None" ]; then
 
             echo "ERROR: Task definition registration failed."
-
             exit 1
-
           fi
 
           echo "new_task_def=$NEW_TASK_DEF" >> "$GITHUB_OUTPUT"
 
           echo "Registered: $NEW_TASK_DEF"
 
-
       # --------------------------------------------------
-      # 8. Deploy new ECS revision
+      # 8. Deploy new revision
       # --------------------------------------------------
 
       - name: Deploy to ECS
-
         run: |
-
           set -euo pipefail
 
           aws ecs update-service \
@@ -356,21 +396,15 @@ jobs:
 
           echo "New ECS deployment initiated."
 
-
       # --------------------------------------------------
       # 9. Wait for ECS stability
       # --------------------------------------------------
 
       - name: Wait for ECS Stability
-
         id: stability
-
         continue-on-error: true
-
         timeout-minutes: 15
-
         run: |
-
           set -euo pipefail
 
           aws ecs wait services-stable \
@@ -380,35 +414,25 @@ jobs:
 
           echo "ECS service is stable."
 
-
       # --------------------------------------------------
       # 10. Automatic rollback
       # --------------------------------------------------
 
       - name: Rollback Deployment
-
         id: rollback
-
         if: steps.stability.outcome == 'failure'
-
         timeout-minutes: 15
-
         run: |
-
           set -euo pipefail
 
           echo "Deployment failed."
-
           echo "Starting automatic rollback."
 
           PREVIOUS_TASK_DEF="${{ steps.current.outputs.task_def }}"
 
           if [ -z "$PREVIOUS_TASK_DEF" ]; then
-
             echo "ERROR: Previous task definition unavailable."
-
             exit 1
-
           fi
 
           echo "Restoring: $PREVIOUS_TASK_DEF"
@@ -426,29 +450,22 @@ jobs:
 
           echo "Rollback completed successfully."
 
-
       # --------------------------------------------------
       # 11. Discover active ALB Target Group
       # --------------------------------------------------
 
       - name: Discover Active ECS Target Group
-
         id: targetgroup
-
         if: |
           always() &&
           (
             steps.stability.outcome == 'success' ||
             steps.rollback.outcome == 'success'
           )
-
         run: |
-
           set -euo pipefail
 
           echo "Discovering ALB configuration..."
-
-          # Find ALB
 
           ALB_ARN=$(aws elbv2 describe-load-balancers \
             --names "$ALB_NAME" \
@@ -457,16 +474,11 @@ jobs:
             --output text)
 
           if [ -z "$ALB_ARN" ] || [ "$ALB_ARN" = "None" ]; then
-
             echo "ERROR: ALB not found."
-
             exit 1
-
           fi
 
           echo "ALB ARN: $ALB_ARN"
-
-          # Find HTTPS listener
 
           LISTENER_ARN=$(aws elbv2 describe-listeners \
             --load-balancer-arn "$ALB_ARN" \
@@ -478,86 +490,62 @@ jobs:
              [ "$LISTENER_ARN" = "None" ]; then
 
             echo "ERROR: HTTPS listener not found."
-
             exit 1
-
           fi
 
           echo "HTTPS Listener: $LISTENER_ARN"
-
-          # Retrieve all listener rules
 
           aws elbv2 describe-rules \
             --listener-arn "$LISTENER_ARN" \
             --region "$AWS_REGION" \
             --output json > listener-rules.json
 
-          # Find ECS-generated gateway rule
-
           jq \
             --arg SUFFIX "$ECS_GATEWAY_HOST_SUFFIX" \
             '
             [
               .Rules[]
-              |
-              select(.IsDefault == false)
-              |
-              select(
-                [
-                  .Conditions[]?
-                  |
-                  select(.Field == "host-header")
-                  |
-                  .Values[]?
-                  |
-                  select(contains($SUFFIX))
-                ] | length > 0
-              )
-              |
-              {
-                ruleArn: .RuleArn,
-                priority: .Priority,
-                targetGroups: [
-                  .Actions[]?
-                  |
-                  select(.Type == "forward")
-                  |
-                  if .TargetGroupArn then
-                    .TargetGroupArn
-                  else
-                    .ForwardConfig.TargetGroups[]?.TargetGroupArn
-                  end
-                ]
-              }
+              | select(.IsDefault == false)
+              | select(
+                  [
+                    .Conditions[]?
+                    | select(.Field == "host-header")
+                    | .Values[]?
+                    | select(contains($SUFFIX))
+                  ] | length > 0
+                )
+              | {
+                  ruleArn: .RuleArn,
+                  priority: .Priority,
+                  targetGroups: [
+                    .Actions[]?
+                    | select(.Type == "forward")
+                    | if .TargetGroupArn then
+                        .TargetGroupArn
+                      else
+                        .ForwardConfig.TargetGroups[]?.TargetGroupArn
+                      end
+                  ]
+                }
             ]
             ' listener-rules.json > ecs-rules.json
 
           RULE_COUNT=$(jq 'length' ecs-rules.json)
 
           if [ "$RULE_COUNT" -ne 1 ]; then
-
             echo "ERROR: Could not uniquely identify ECS gateway rule."
-
             cat ecs-rules.json
-
             exit 1
-
           fi
-
-          # Extract active target group
 
           TG_COUNT=$(jq \
             '[.[0].targetGroups[]] | unique | length' \
             ecs-rules.json)
 
           if [ "$TG_COUNT" -ne 1 ]; then
-
-            echo "ERROR: ECS rule does not have exactly one target group."
-
+            echo "ERROR: Expected exactly one target group."
             cat ecs-rules.json
-
             exit 1
-
           fi
 
           ACTIVE_TG=$(jq -r \
@@ -568,18 +556,13 @@ jobs:
              [ "$ACTIVE_TG" = "null" ]; then
 
             echo "ERROR: Active Target Group not found."
-
             exit 1
-
           fi
 
           echo "Active ECS Target Group: $ACTIVE_TG"
 
           echo "target_group_arn=$ACTIVE_TG" >> "$GITHUB_OUTPUT"
-
           echo "listener_arn=$LISTENER_ARN" >> "$GITHUB_OUTPUT"
-
-          # Display target group details
 
           aws elbv2 describe-target-groups \
             --target-group-arns "$ACTIVE_TG" \
@@ -593,28 +576,22 @@ jobs:
             }' \
             --output table
 
-
       # --------------------------------------------------
-      # 12. Verify active Target Group health
+      # 12. Verify Target Group health
       # --------------------------------------------------
 
       - name: Verify Target Group Health
-
         id: targethealth
-
         if: steps.targetgroup.outcome == 'success'
-
-        timeout-minutes: 4
-
+        timeout-minutes: 5
         run: |
-
           set -euo pipefail
 
           ACTIVE_TG="${{ steps.targetgroup.outputs.target_group_arn }}"
 
           echo "Checking active Target Group health..."
 
-          for ATTEMPT in $(seq 1 18); do
+          for ATTEMPT in $(seq 1 24); do
 
             aws elbv2 describe-target-health \
               --target-group-arn "$ACTIVE_TG" \
@@ -624,28 +601,16 @@ jobs:
             HEALTHY=$(jq '
               [
                 .TargetHealthDescriptions[]
-                |
-                select(.TargetHealth.State == "healthy")
-              ] | length
-            ' target-health.json)
-
-            UNHEALTHY=$(jq '
-              [
-                .TargetHealthDescriptions[]
-                |
-                select(.TargetHealth.State == "unhealthy")
+                | select(.TargetHealth.State == "healthy")
               ] | length
             ' target-health.json)
 
             echo "Attempt: $ATTEMPT"
-
             echo "Healthy targets: $HEALTHY"
-
-            echo "Unhealthy targets: $UNHEALTHY"
 
             if [ "$HEALTHY" -ge 1 ]; then
 
-              echo "Target Group has healthy targets."
+              echo "Target Group is healthy."
 
               jq '
                 .TargetHealthDescriptions[] |
@@ -658,106 +623,71 @@ jobs:
               ' target-health.json
 
               exit 0
-
             fi
 
-            echo "Waiting for healthy targets..."
-
             sleep 10
-
           done
 
           echo "ERROR: No healthy targets found."
-
           cat target-health.json
-
           exit 1
 
-
       # --------------------------------------------------
-      # 13. Synchronize custom HTTPS domain routing
+      # 13. Synchronize custom HTTPS domain
       # --------------------------------------------------
 
       - name: Synchronize Custom Domain Target Group
-
         id: sync
-
-        if: |
-          always() &&
-          steps.targethealth.outcome == 'success'
-
+        if: steps.targethealth.outcome == 'success'
         run: |
-
           set -euo pipefail
 
           LISTENER_ARN="${{ steps.targetgroup.outputs.listener_arn }}"
-
           ACTIVE_TG="${{ steps.targetgroup.outputs.target_group_arn }}"
 
           echo "Synchronizing custom domain routing..."
-
           echo "Domain: $DOMAIN_HOST"
-
-          echo "Active Target Group: $ACTIVE_TG"
-
-          # Retrieve listener rules again
+          echo "Target Group: $ACTIVE_TG"
 
           aws elbv2 describe-rules \
             --listener-arn "$LISTENER_ARN" \
             --region "$AWS_REGION" \
             --output json > current-rules.json
 
-          # Find custom domain rule
-
           jq \
             --arg DOMAIN "$DOMAIN_HOST" \
             '
             [
               .Rules[]
-              |
-              select(.IsDefault == false)
-              |
-              select(
-                [
-                  .Conditions[]?
-                  |
-                  select(.Field == "host-header")
-                  |
-                  .Values[]?
-                  |
-                  ascii_downcase
-                  |
-                  select(. == ($DOMAIN | ascii_downcase))
-                ] | length > 0
-              )
-              |
-              {
-                ruleArn: .RuleArn,
-                priority: .Priority,
-                actions: .Actions
-              }
+              | select(.IsDefault == false)
+              | select(
+                  [
+                    .Conditions[]?
+                    | select(.Field == "host-header")
+                    | .Values[]?
+                    | ascii_downcase
+                    | select(. == ($DOMAIN | ascii_downcase))
+                  ] | length > 0
+                )
+              | {
+                  ruleArn: .RuleArn,
+                  priority: .Priority
+                }
             ]
             ' current-rules.json > domain-rules.json
 
           DOMAIN_RULE_COUNT=$(jq 'length' domain-rules.json)
 
           if [ "$DOMAIN_RULE_COUNT" -ne 1 ]; then
-
-            echo "ERROR: Custom domain rule not found or ambiguous."
-
+            echo "ERROR: Custom domain rule missing or ambiguous."
             cat domain-rules.json
-
             exit 1
-
           fi
 
           DOMAIN_RULE_ARN=$(jq -r \
-            '.[0].ruleArn' \
-            domain-rules.json)
+            '.[0].ruleArn' domain-rules.json)
 
           echo "Custom domain rule: $DOMAIN_RULE_ARN"
-
-          # Update HTTPS rule to active ECS Target Group
 
           aws elbv2 modify-rule \
             --rule-arn "$DOMAIN_RULE_ARN" \
@@ -766,7 +696,7 @@ jobs:
 
           echo "Custom domain routing updated."
 
-          # Verify updated rule
+          # Verify routing.
 
           aws elbv2 describe-rules \
             --listener-arn "$LISTENER_ARN" \
@@ -777,52 +707,38 @@ jobs:
             --arg ARN "$DOMAIN_RULE_ARN" \
             '
             .Rules[]
-            |
-            select(.RuleArn == $ARN)
-            |
-            .Actions[]
-            |
-            select(.Type == "forward")
-            |
-            if .TargetGroupArn then
-              .TargetGroupArn
-            else
-              .ForwardConfig.TargetGroups[0].TargetGroupArn
-            end
+            | select(.RuleArn == $ARN)
+            | .Actions[]
+            | select(.Type == "forward")
+            | if .TargetGroupArn then
+                .TargetGroupArn
+              else
+                .ForwardConfig.TargetGroups[0].TargetGroupArn
+              end
             ' verified-rules.json)
 
           if [ "$ACTUAL_TG" != "$ACTIVE_TG" ]; then
-
             echo "ERROR: Domain Target Group synchronization failed."
-
             echo "Expected: $ACTIVE_TG"
-
             echo "Actual: $ACTUAL_TG"
-
             exit 1
-
           fi
 
           echo "HTTPS routing verified successfully."
-
-          echo "Domain now points to the active ECS Target Group."
-
 
       # --------------------------------------------------
       # 14. Verify actual website
       # --------------------------------------------------
 
       - name: Verify Website
-
         if: steps.sync.outcome == 'success'
-
         run: |
-
           set -euo pipefail
 
-          echo "Verifying production website..."
-
           URL="https://${DOMAIN_HOST}/api/config"
+
+          echo "Verifying production website..."
+          echo "URL: $URL"
 
           SUCCESS=0
 
@@ -837,56 +753,38 @@ jobs:
               "$URL" || true)
 
             echo "Attempt: $ATTEMPT"
-
             echo "HTTP Status: $HTTP_CODE"
 
             if [ "$HTTP_CODE" = "200" ]; then
-
               SUCCESS=1
-
               break
-
             fi
 
             sleep 10
-
           done
 
           if [ "$SUCCESS" -ne 1 ]; then
-
             echo "ERROR: Website verification failed."
-
             cat website-response.json || true
-
             exit 1
-
           fi
 
           echo "Production website is responding successfully."
-
-          echo "HTTP 200 verified: $URL"
-
 
       # --------------------------------------------------
       # 15. Final ECS deployment verification
       # --------------------------------------------------
 
       - name: Verify ECS Deployment
-
         if: steps.stability.outcome == 'success'
-
         run: |
-
           set -euo pipefail
-
-          echo "Final ECS deployment status:"
 
           aws ecs describe-services \
             --cluster "$ECS_CLUSTER" \
             --services "$ECS_SERVICE" \
             --region "$AWS_REGION" \
             --output json |
-
           jq '{
             serviceName: .services[0].serviceName,
             status: .services[0].status,
@@ -904,57 +802,41 @@ jobs:
             ]
           }'
 
-          echo "TASKBOARD ECS DEPLOYMENT SUCCESSFUL!"
-
-
       # --------------------------------------------------
       # 16. Final workflow result
       # --------------------------------------------------
 
       - name: Check Deployment Result
-
         if: always()
-
         run: |
-
           set -euo pipefail
 
           if [ "${{ steps.stability.outcome }}" != "success" ]; then
-
-            echo "ERROR: New ECS deployment failed."
-
-            echo "Rollback outcome: ${{ steps.rollback.outcome }}"
-
-            echo "Previous version restoration attempted."
-
+            echo "ERROR: ECS deployment failed."
+            echo "Rollback: ${{ steps.rollback.outcome }}"
             exit 1
+          fi
 
+          if [ "${{ steps.targetgroup.outcome }}" != "success" ]; then
+            echo "ERROR: Target Group discovery failed."
+            exit 1
           fi
 
           if [ "${{ steps.targethealth.outcome }}" != "success" ]; then
-
             echo "ERROR: Target Group health verification failed."
-
             exit 1
-
           fi
 
           if [ "${{ steps.sync.outcome }}" != "success" ]; then
-
-            echo "ERROR: Custom domain routing synchronization failed."
-
+            echo "ERROR: HTTPS routing synchronization failed."
             exit 1
-
           fi
 
-          echo "All deployment checks passed."
-
+          echo "=================================="
+          echo "ALL DEPLOYMENT CHECKS PASSED"
+          echo "=================================="
           echo "ECS: HEALTHY"
-
           echo "TARGET GROUP: HEALTHY"
-
           echo "HTTPS ROUTING: SYNCHRONIZED"
-
           echo "WEBSITE: VERIFIED"
-
           echo "TASKBOARD DEPLOYMENT SUCCESSFUL!"
