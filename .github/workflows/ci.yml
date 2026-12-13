@@ -60,7 +60,7 @@ jobs:
 
       # 8. Filesystem security scan
       - name: Trivy Filesystem Scan
-        uses: aquasecurity/trivy-action@0.36.0
+        uses: aquasecurity/trivy-action@master
         with:
           scan-type: fs
           scan-ref: .
